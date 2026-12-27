@@ -4,7 +4,7 @@ workflows:
     instance_type: mac_mini_m2
     max_build_duration: 45
     integrations:
-      app_store_connect: TransCasa ASC
+      app_store_connect: casa_admin
     environment:
       xcode: latest
       vars:
@@ -12,9 +12,6 @@ workflows:
         XCODE_SCHEME: ReceiptSplitter
         BUNDLE_ID: com.casanova.receiptsplitter
         APP_STORE_APPLE_ID: 6847392453
-      ios_signing:
-        distribution_type: app_store
-        bundle_identifier: com.casanova.receiptsplitter
     triggering:
       events:
         - push
@@ -30,75 +27,39 @@ workflows:
         script: |
           xcodebuild clean -project "$XCODE_PROJECT" -scheme "$XCODE_SCHEME" || true
           rm -rf build DerivedData
-      - name: Set build number from latest TestFlight build
-        script: |
-          LATEST=$(app-store-connect get-latest-testflight-build-number "$APP_STORE_APPLE_ID" 2>/dev/null || echo 0)
-          NEXT=$((LATEST + 1))
-          echo "Using build number $NEXT"
-          agvtool new-version -all "$NEXT"
-      - name: Resolve signing
-        script: xcode-project use-profiles
-      - name: Build and archive
+      - name: Set build number
+        script: /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $(date -u +%y%m%d%H%M)" ReceiptSplitter/Info.plist
+      - name: Archive and export (Apple cloud signing, no local certificate)
         script: |
           set -e
-          DIR="$HOME/Library/MobileDevice/Provisioning Profiles"
-          APP_PROFILE=""
-          TEAM=""
-          for F in "$DIR"/*.mobileprovision; do
-            [ -f "$F" ] || continue
-            security cms -D -i "$F" > /tmp/p.plist 2>/dev/null || continue
-            APPID=$(/usr/libexec/PlistBuddy -c "Print :Entitlements:application-identifier" /tmp/p.plist 2>/dev/null || true)
-            case "$APPID" in
-              *".$BUNDLE_ID")
-                if /usr/libexec/PlistBuddy -c "Print :Entitlements:get-task-allow" /tmp/p.plist 2>/dev/null | grep -q true; then
-                  continue
-                fi
-                APP_PROFILE=$(/usr/libexec/PlistBuddy -c "Print :Name" /tmp/p.plist)
-                TEAM=$(/usr/libexec/PlistBuddy -c "Print :TeamIdentifier:0" /tmp/p.plist)
-                break;;
-            esac
-          done
-          if [ -z "$APP_PROFILE" ] || [ -z "$TEAM" ]; then
-            echo "!!! No App Store provisioning profile found for $BUNDLE_ID" >&2
-            ls -la "$DIR" >&2 || true
-            exit 1
-          fi
-          echo "Profile: $APP_PROFILE"
-          echo "Team:    $TEAM"
-          ARCHIVE="$CM_BUILD_DIR/build/ios/ReceiptSplitter.xcarchive"
-          mkdir -p /tmp/xcodebuild_logs "$CM_BUILD_DIR/build/ios/ipa"
-          xcodebuild archive \
-            -project "$CM_BUILD_DIR/$XCODE_PROJECT" \
-            -scheme "$XCODE_SCHEME" \
-            -configuration Release \
-            -destination "generic/platform=iOS" \
-            -archivePath "$ARCHIVE" \
-            DEVELOPMENT_TEAM="$TEAM" \
-            CODE_SIGN_STYLE=Manual \
-            CODE_SIGN_IDENTITY="Apple Distribution" \
-            PROVISIONING_PROFILE_SPECIFIER="$APP_PROFILE" > /tmp/xcodebuild_logs/archive.log 2>&1 \
-            || { echo "!!! Archive failed:"; grep -E "error:" /tmp/xcodebuild_logs/archive.log | sort -u | head -40; tail -n 30 /tmp/xcodebuild_logs/archive.log; exit 1; }
-          echo "Archive OK"
-          cat > /tmp/ExportOptions.plist <<PLIST
+          python3 - <<'PYEOF'
+          import os,re,textwrap
+          raw=os.environ["APP_STORE_CONNECT_PRIVATE_KEY"].strip()
+          path=raw[6:] if raw.startswith("@file:") else raw
+          if path.startswith("/") and os.path.isfile(path): raw=open(path).read()
+          body=re.sub(r"-----[A-Z ]+-----|\s+","",raw.replace("\\n","\n"))
+          pem="-----BEGIN PRIVATE KEY-----\n"+"\n".join(textwrap.wrap(body,64))+"\n-----END PRIVATE KEY-----\n"
+          open(os.path.expanduser("~/AuthKey.p8"),"w").write(pem)
+          PYEOF
+          cat > ExportOptions.plist <<PLIST
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0"><dict>
             <key>method</key><string>app-store-connect</string>
-            <key>signingStyle</key><string>manual</string>
-            <key>teamID</key><string>$TEAM</string>
+            <key>teamID</key><string>WRPJR8BTHV</string>
+            <key>signingStyle</key><string>automatic</string>
             <key>destination</key><string>export</string>
-            <key>uploadSymbols</key><true/>
-            <key>provisioningProfiles</key><dict>
-              <key>$BUNDLE_ID</key><string>$APP_PROFILE</string>
-            </dict>
           </dict></plist>
           PLIST
-          xcodebuild -exportArchive \
-            -archivePath "$ARCHIVE" \
-            -exportOptionsPlist /tmp/ExportOptions.plist \
-            -exportPath "$CM_BUILD_DIR/build/ios/ipa" > /tmp/xcodebuild_logs/export.log 2>&1 \
-            || { echo "!!! Export failed:"; grep -E "error" /tmp/xcodebuild_logs/export.log | sort -u | head -40; exit 1; }
-          ls -la "$CM_BUILD_DIR/build/ios/ipa"
+          xcodebuild archive -project "ReceiptSplitter.xcodeproj" -scheme "ReceiptSplitter" -configuration Release \
+            -destination 'generic/platform=iOS' -archivePath build/app.xcarchive \
+            DEVELOPMENT_TEAM=WRPJR8BTHV CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" CURRENT_PROJECT_VERSION=$(date -u +%y%m%d%H%M) > archive.log 2>&1 \
+            || { tail -60 archive.log; exit 1; }
+          xcodebuild -exportArchive -archivePath build/app.xcarchive -exportPath build/ios/ipa \
+            -exportOptionsPlist ExportOptions.plist -allowProvisioningUpdates \
+            -authenticationKeyPath "$HOME/AuthKey.p8" \
+            -authenticationKeyID "$APP_STORE_CONNECT_KEY_IDENTIFIER" \
+            -authenticationKeyIssuerID "$APP_STORE_CONNECT_ISSUER_ID"
     artifacts:
       - build/ios/ipa/*.ipa
       - /tmp/xcodebuild_logs/*.log
